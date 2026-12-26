@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Sky Earth</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/cesium@1.124.0/Build/Cesium/Widgets/widgets.css">
+<script>window.CESIUM_BASE_URL="https://cdn.jsdelivr.net/npm/cesium@1.124.0/Build/Cesium/"</script>
+<script src="https://cdn.jsdelivr.net/npm/cesium@1.124.0/Build/Cesium/Cesium.js"></script>
+<style>
+html,body,#g{margin:0;width:100%;height:100%;overflow:hidden;background:#061426;font:600 14px system-ui,sans-serif;color:#fff;touch-action:none;user-select:none}
+.p{position:fixed;background:#0b2545cc;border:1px solid #8ecae655;border-radius:10px;padding:8px}
+#hud{top:8px;left:8px;font-size:18px;line-height:1.5;white-space:pre}
+#bar{top:8px;right:8px;display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;max-width:65%}
+button,select{font:inherit;color:#fff;background:#13315c;border:1px solid #8ecae6;border-radius:8px;padding:9px 12px}
+#joy{left:24px;bottom:44px;width:150px;height:150px;border-radius:50%;padding:0}
+#knob{position:absolute;left:45px;top:45px;width:60px;height:60px;border-radius:50%;background:#ffb703}
+#thr{right:24px;bottom:44px;text-align:center}
+#t{writing-mode:vertical-lr;direction:rtl;height:170px;width:50px}
+#msg{position:fixed;top:28%;width:100%;text-align:center;font-size:28px;text-shadow:0 2px 6px #000;pointer-events:none}
+</style></head><body>
+<div id="g"></div>
+<div class="p" id="hud">Loading Earth…</div>
+<div class="p" id="bar">
+<select id="plane"><option value="jet">Fighter jet</option><option value="air">Airliner</option><option value="prop">Prop plane</option></select>
+<select id="city"></select>
+<button id="cam">Camera</button><button id="boost">Warp off</button><button id="snd">Sound off</button><button id="hd">HD off</button><button id="g3d">3D cities</button>
+</div>
+<div class="p" id="joy"><div id="knob"></div></div>
+<div class="p" id="thr">Throttle<br><input id="t" type="range" min="0" max="100" value="65"></div>
+<div id="msg"></div>
+<script>
+const C=Cesium,$=id=>document.getElementById(id),R=6371000,clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+function say(t,s=3){$('msg').textContent=t;clearTimeout(say.x);say.x=setTimeout(()=>$('msg').textContent='',s*1000)}
+(async()=>{
+if(!window.Cesium)return;
+const v=new C.Viewer('g',{baseLayer:new C.ImageryLayer(new C.UrlTemplateImageryProvider({
+url:'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',maximumLevel:18,credit:'Imagery © Esri, Maxar, Earthstar Geographics'})),
+animation:false,timeline:false,baseLayerPicker:false,geocoder:false,homeButton:false,sceneModePicker:false,navigationHelpButton:false,fullscreenButton:false,infoBox:false,selectionIndicator:false});
+const sc=v.scene;v.resolutionScale=.75;sc.globe.maximumScreenSpaceError=3;sc.globe.depthTestAgainstTerrain=true;
+sc.screenSpaceCameraController.enableInputs=false;
+C.ArcGISTiledElevationTerrainProvider.fromUrl('https://elevation3d.arcgis.com/arcgis/rest/services/WorldElevation3D/Terrain3D/ImageServer')
+.then(t=>v.terrainProvider=t).catch(()=>say('Mountains failed to load, flying flat map'));
+
+// ---------- planes: nose +X, left +Y, up +Z (metres) ----------
+let parts=[],prop=null;
+const col=h=>C.ColorGeometryInstanceAttribute.fromColor(C.Color.fromCssColorString(h));
+function add(geometry,color,pos=[0,0,0],rot){
+ const m=C.Matrix4.fromTranslation(new C.Cartesian3(...pos));
+ if(rot)C.Matrix4.multiplyByMatrix3(m,rot,m);
+ const p=sc.primitives.add(new C.Primitive({geometryInstances:new C.GeometryInstance({geometry,modelMatrix:m,attributes:{color:col(color)}}),
+ appearance:new C.PerInstanceColorAppearance({translucent:false,closed:false}),asynchronous:false}));
+ parts.push(p);return p}
+const VF=C.PerInstanceColorAppearance.VERTEX_FORMAT;
+const ball=(x,y,z)=>new C.EllipsoidGeometry({radii:new C.Cartesian3(x,y,z),vertexFormat:VF});
+const tube=(len,back,front)=>new C.CylinderGeometry({length:len,bottomRadius:back,topRadius:front,slices:24,vertexFormat:VF});
+const alongX=C.Matrix3.fromRotationY(Math.PI/2);
+function slab(pts,t){ // extruded flat shape for wings and fins
+ const n=pts.length,pos=[],idx=[];
+ const tri=(a,b,c)=>{const k=pos.length/3;pos.push(...a,...b,...c);idx.push(k,k+1,k+2)};
+ const hi=pts.map(p=>[p[0],p[1],(p[2]||0)+t]),lo=pts.map(p=>[p[0],p[1],(p[2]||0)-t]);
+ for(let i=1;i<n-1;i++){tri(hi[0],hi[i],hi[i+1]);tri(lo[0],lo[i+1],lo[i])}
+ for(let i=0;i<n;i++){const j=(i+1)%n;tri(lo[i],lo[j],hi[j]);tri(lo[i],hi[j],hi[i])}
+ const g=new C.Geometry({attributes:{position:new C.GeometryAttribute({componentDatatype:C.ComponentDatatype.DOUBLE,componentsPerAttribute:3,values:new Float64Array(pos)})},
+ indices:new Uint16Array(idx),primitiveType:C.PrimitiveType.TRIANGLES,boundingSphere:C.BoundingSphere.fromVertices(pos)});
+ return C.GeometryPipeline.computeNormal(g)}
+const wings=(c,x,z,root,tip,span,sweep,dz=0)=>[1,-1].forEach(s=>add(slab([[x+root/2,0,z],[x+root/2-sweep,s*span,z+dz],[x+root/2-sweep-tip,s*span,z+dz],[x-root/2,0,z]],.12),c));
+const fin=(c,x,y,h,len)=>add(slab([[x+len,0,0],[x,0,h],[x-len*.4,0,h],[x-len*.2,0,0]].map(p=>[p[0],p[2],p[1]]),.1),c,[0,y,0],C.Matrix3.fromRotationX(Math.PI/2));
+const P={
+jet:{max:600,stall:90,turn:1.1,dist:38,nose:5,build(){
+ add(tube(12,1.1,.9),'#8d99ae',[0,0,0],alongX);add(tube(5,.9,.05),'#6c757d',[8.5,0,0],alongX);
+ add(tube(2,.6,.9),'#333333',[-7,0,0],alongX);add(ball(2.4,.65,.7),'#1d3557',[3.5,0,.8]);
+ wings('#7b879c',-1,0,7,1.2,6,5);wings('#7b879c',-5.5,0,3,.8,3.5,2.2);fin('#d62828',-5.5,1,3.2,2.5);fin('#d62828',-5.5,-1,3.2,2.5);
+ add(ball(1.5,.5,.5),'#ff9f1c',[-8.3,0,0])}},
+air:{max:270,stall:70,turn:.45,dist:95,nose:19,build(){
+ add(tube(30,2.4,2.4),'#f1faee',[0,0,0],alongX);add(ball(5,2.4,2.4),'#f1faee',[15,0,0]);add(tube(9,.5,2.4),'#f1faee',[-19.5,0,0],alongX);
+ add(ball(1.5,1.6,.7),'#14213d',[17.8,0,1]);wings('#ced4da',0,-.8,8,2,19,9,2);wings('#ced4da',-19,.5,4,1.2,7,4);fin('#e63946',-19,0,9,5);
+ [8,-8].forEach(y=>{add(tube(5,.9,1.3),'#457b9d',[1,y,-2.3],alongX);add(ball(.3,1.1,1.1),'#222222',[3.5,y,-2.3])})}},
+prop:{max:110,stall:28,turn:.9,dist:26,nose:1,build(){
+ add(tube(5,.9,.9),'#ffb703',[0,0,0],alongX);add(tube(4,.2,.9),'#ffb703',[-4.5,0,0],alongX);add(ball(.9,.9,.9),'#d00000',[2.6,0,0]);
+ add(ball(1.3,.75,.6),'#1d3557',[.3,0,.8]);wings('#fb8500',.5,1.3,1.8,1.4,6,.2);wings('#fb8500',-5.8,.2,1.1,.8,2.3,.3);fin('#d00000',-5.8,0,2,1.3);
+ [1.2,-1.2].forEach(y=>add(ball(.45,.25,.45),'#222222',[.8,y,-1.5]));
+ prop=add(C.BoxGeometry.fromDimensions({dimensions:new C.Cartesian3(.1,.25,4),vertexFormat:VF}),'#222222',[0,0,0])}}};
+
+// ---------- state ----------
+const cities={'Swiss Alps':[46.55,7.98,4800],'Dubai':[25.19,55.27,900],'New York':[40.69,-74.03,800],'Grand Canyon':[36.1,-112.1,3000],'Mount Everest':[27.9,86.9,9800],'Tokyo':[35.65,139.75,1000],'Rio':[-22.95,-43.19,1100],'London':[51.5,-.13,800],'Karachi':[24.86,67.01,800],'Cairo':[29.98,31.13,700]};
+for(const k in cities)$('city').add(new Option(k));
+let s={},type='jet',view=0,warp=1,score=0,ring=null,tiles=null,jx=0,jy=0,keys={};
+function frame(lat,lon,alt,h,p,r){return C.Transforms.headingPitchRollToFixedFrame(C.Cartesian3.fromDegrees(lon,lat,alt),new C.HeadingPitchRoll(h-Math.PI/2,p,r))}
+function spawn(){const[lat,lon,alt]=cities[$('city').value];s={lat,lon,alt,h:0,p:0,r:0,v:P[type].max*.6};newRing()}
+function setPlane(t){type=t;parts.forEach(p=>sc.primitives.remove(p));parts=[];prop=null;P[t].build();s.v=Math.min(s.v,P[t].max)}
+function newRing(){
+ if(ring)v.entities.remove(ring.e);
+ const h=s.h+(Math.random()-.5)*.8,d=Math.max(600,s.v*7),rad=P[type].dist*2.5;
+ const lat=s.lat+C.Math.toDegrees(d*Math.cos(h)/R),lon=s.lon+C.Math.toDegrees(d*Math.sin(h)/(R*Math.cos(C.Math.toRadians(s.lat))));
+ const alt=Math.max(300,s.alt+(Math.random()-.5)*200),m=frame(lat,lon,alt,h,0,0),pts=[];
+ for(let i=0;i<=40;i++){const a=i/40*Math.PI*2;pts.push(C.Matrix4.multiplyByPoint(m,new C.Cartesian3(0,Math.cos(a)*rad,Math.sin(a)*rad),new C.Cartesian3()))}
+ ring={rad,pos:C.Cartesian3.fromDegrees(lon,lat,alt),e:v.entities.add({polyline:{positions:pts,width:9,arcType:C.ArcType.NONE,material:new C.PolylineGlowMaterialProperty({color:C.Color.GOLD,glowPower:.3})}})}}
+
+// ---------- input ----------
+const joy=$('joy'),knob=$('knob');let jid=null;
+function move(e){if(e.pointerId!==jid)return;const b=joy.getBoundingClientRect();jx=clamp((e.clientX-b.x-75)/60,-1,1);jy=clamp((e.clientY-b.y-75)/60,-1,1);knob.style.transform=`translate(${jx*45}px,${jy*45}px)`}
+joy.onpointerdown=e=>{jid=e.pointerId;joy.setPointerCapture(jid);move(e)};joy.onpointermove=move;
+joy.onpointerup=joy.onpointercancel=()=>{jid=null;jx=jy=0;knob.style.transform=''};
+onkeydown=e=>keys[e.key]=1;onkeyup=e=>keys[e.key]=0;
+$('plane').onchange=e=>{setPlane(e.target.value);newRing()};$('city').onchange=spawn;
+$('cam').onclick=()=>view=(view+1)%3;
+$('boost').onclick=e=>{warp=warp===1?8:1;e.target.textContent=warp>1?'Warp 8×':'Warp off'};
+$('hd').onclick=e=>{const hd=v.resolutionScale<1;v.resolutionScale=hd?1:.75;sc.globe.maximumScreenSpaceError=hd?2:3;e.target.textContent=hd?'HD on':'HD off'};
+let ac,osc,gain;
+$('snd').onclick=e=>{if(!ac){ac=new AudioContext();osc=ac.createOscillator();osc.type='sawtooth';const f=ac.createBiquadFilter();f.frequency.value=320;gain=ac.createGain();gain.gain.value=0;osc.connect(f).connect(gain).connect(ac.destination);osc.start()}
+ const on=!gain.gain.value;gain.gain.value=on?.08:0;e.target.textContent=on?'Sound on':'Sound off'};
+$('g3d').onclick=async()=>{
+ if(tiles){tiles.show=!tiles.show;sc.globe.show=!tiles.show;return}
+ const key=prompt('Paste your free Cesium ion token. Add "Google Photorealistic 3D Tiles" to My Assets on cesium.com/ion first.');
+ if(!key)return;C.Ion.defaultAccessToken=key.trim();
+ try{tiles=sc.primitives.add(await C.createGooglePhotorealistic3DTileset());tiles.maximumScreenSpaceError=24;sc.globe.show=false;say('3D cities on')}catch(e){say('Token did not work. Check it and try again.',5)}};
+
+// ---------- loop ----------
+$('city').value='Swiss Alps';setPlane(type);spawn();say('Push the stick up to climb. Fly through gold rings.',6);
+let last=performance.now(),spin=0;
+sc.preUpdate.addEventListener(()=>{
+ const now=performance.now(),dt=Math.min(.05,(now-last)/1000);last=now;const q=P[type];
+ const x=clamp(jx+(keys.ArrowRight||0)-(keys.ArrowLeft||0),-1,1),y=clamp(-jy+(keys.ArrowUp||0)-(keys.ArrowDown||0),-1,1),th=$('t').value/100;
+ s.v+=(q.max*(.15+.85*th)-s.v-Math.sin(s.p)*q.max*.3)*dt*.5;
+ s.r+=(x*1.1-s.r)*dt*3;s.p+=(y*.7-s.p)*dt*1.8;
+ s.h=C.Math.zeroToTwoPi(s.h+Math.sin(s.r)*q.turn*dt);
+ const d=s.v*warp*dt,fwd=d*Math.cos(s.p);
+ s.lat=clamp(s.lat+C.Math.toDegrees(fwd*Math.cos(s.h)/R),-85,85);
+ s.lon+=C.Math.toDegrees(fwd*Math.sin(s.h)/(R*Math.cos(C.Math.toRadians(s.lat))));
+ s.lon=((s.lon+540)%360)-180;
+ s.alt=Math.min(30000,s.alt+d*Math.sin(s.p));
+ const stall=s.v<q.stall;if(stall)s.alt-=(q.stall-s.v)*dt*2;
+ const carto=C.Cartographic.fromDegrees(s.lon,s.lat);
+ let ground=sc.globe.getHeight(carto);
+ if(tiles&&tiles.show)ground=sc.sampleHeightSupported?sc.sampleHeight(carto,[...parts,ring.e]):undefined;
+ if(ground!==undefined&&s.alt<Math.max(0,ground)+3){say('Crashed! Back in the sky you go.');s.alt=Math.max(0,ground)+800;s.p=s.r=0;s.v=q.max*.6;newRing()}
+ const m=frame(s.lat,s.lon,s.alt,s.h,s.p,s.r);
+ parts.forEach(p=>{p.modelMatrix=m;p.show=view!==2});
+ if(prop&&view!==2){spin+=dt*(10+th*40);const l=C.Matrix4.fromRotationTranslation(C.Matrix3.fromRotationX(spin),new C.Cartesian3(3.6,0,0));prop.modelMatrix=C.Matrix4.multiply(m,l,new C.Matrix4())}
+ // camera: chase, far, cockpit
+ const k=view===1?3:1,cm=frame(s.lat,s.lon,s.alt,s.h,s.p*.6,view===2?s.r:0);
+ const off=view===2?new C.Cartesian3(q.nose,0,1.8):new C.Cartesian3(-q.dist*k,0,q.dist*.3*k);
+ v.camera.setView({destination:C.Matrix4.multiplyByPoint(cm,off,new C.Cartesian3()),orientation:{heading:s.h,pitch:view===2?s.p:s.p*.6-.22,roll:view===2?s.r:s.r*.2}});
+ sc.light=new C.DirectionalLight({direction:C.Cartesian3.clone(v.camera.directionWC),intensity:2});
+ const me=C.Cartesian3.fromDegrees(s.lon,s.lat,s.alt),gap=C.Cartesian3.distance(me,ring.pos);
+ if(gap<ring.rad+d){score++;say('Ring '+score+' cleared',1.5);newRing()}else if(gap>Math.max(3000,s.v*20))newRing();
+ if(osc)osc.frequency.value=40+th*90+s.v*.08;
+ $('hud').textContent=`${Math.round(s.v*3.6*warp)} km/h\n${Math.round(s.alt)} m up\nHeading ${Math.round(C.Math.toDegrees(s.h))}°\nRings ${score}${stall?'\nSTALL! Add throttle':''}`;
+});
+})().catch(e=>say('Could not start: '+e.message,20));
+if(!window.Cesium)say('Could not load the map engine. Check your internet and reload.',60);
+</script></body></html>
